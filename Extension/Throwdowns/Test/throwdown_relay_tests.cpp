@@ -143,6 +143,10 @@ bool queue_throwdown_end_turn(std::uint32_t player) noexcept {
     calls.push_back({"end turn", {}, player});
     return true;
 }
+std::optional<std::int32_t> test_turn_seconds; // the Duration the next drop's settings carry
+std::optional<std::int32_t> throwdown_settings_duration(const std::vector<std::uint8_t> &) noexcept {
+    return test_turn_seconds;
+}
 } // namespace dingosdk::multiplayer
 
 using namespace dingosdk::multiplayer;
@@ -634,6 +638,49 @@ void alone_flow() {
           "The throwdown was not ended once the last other player quit too");
     end_session();
 }
+// S.K.A.T.E. turn timeouts are the owner's: a local turn with nothing submitted is called a miss
+// here, and relayed, before the drop's turn timer (and so any other server's) runs out.
+void owner_timeout_flow() {
+    using namespace std::chrono_literals;
+    const ThrowdownRelayInput two{me, {{leader, 3}}, true, 93};
+    const auto turn_started = [](std::uint32_t id) {
+        ThrowdownLocalAction a{Local::turn_started};
+        a.player = id;
+        throwdown_relay_local(std::move(a));
+    };
+    const auto attempts = [](const std::vector<ThrowdownMessage> &out) {
+        std::vector<ThrowdownMessage> found;
+        for (const auto &m : out) if (m.kind == Kind::attempt) found.push_back(m);
+        return found;
+    };
+    test_turn_seconds = 10;
+    join_running_skate(two, false);
+    turn_started(2);
+    check(attempts(tick(two)).empty() && count("missed") == 0, "A local turn was called a miss as soon as it started");
+    std::this_thread::sleep_for(7100ms); // 10 s turns: called 3 s before they run out
+    auto out = attempts(tick(two));
+    check(out.size() == 1 && out[0].value == 1 && !out[0].add, "A local turn running out was not relayed as a miss in time");
+    check(count("missed") == 1 && find("missed")->id == 2,
+          "A local turn running out was not ended as a miss on the local server");
+    // What comes after it for that turn is not sent again: the client's late landing, the timer.
+    ThrowdownLocalAction late{Local::attempt};
+    late.player = 2; late.add = true;
+    throwdown_relay_local(std::move(late));
+    ThrowdownLocalAction timer{Local::timer_failed};
+    timer.player = 2;
+    throwdown_relay_local(std::move(timer));
+    turn_started(0x303);
+    check(attempts(tick(two)).empty(), "A local turn already called a miss was relayed again");
+    // A local turn the local server ended with nothing submitted goes out as a miss too.
+    turn_started(2);
+    tick(two);
+    turn_started(0x303);
+    out = attempts(tick(two));
+    check(out.size() == 1 && out[0].value == 2 && !out[0].add,
+          "A local turn that ended here with nothing submitted was not relayed as a miss");
+    test_turn_seconds.reset();
+    end_session();
+}
 // Coop challenges: a start near other players invites them; attempts and leaves are replayed.
 void challenge_flow() {
     // The local player leads: another player 20 m away, a third far off.
@@ -1054,13 +1101,14 @@ int main() {
         grouped_number_checks();
         skate_flow();
         alone_flow();
+        owner_timeout_flow();
         challenge_flow();
         beacon_flow();
         level_change_flow();
         plugin_host_flow();
         legacy_mode_tags_are_ignored();
         custom_flag_flow();
-        std::cout << "Throwdown relay: guest, leader, removal, Spot Battle, S.K.A.T.E., last-player, coop challenge, party beacon, level change, plugin drop, legacy mode tag and custom flag flows passed.\n";
+        std::cout << "Throwdown relay: guest, leader, removal, Spot Battle, S.K.A.T.E., last-player, turn timeout, coop challenge, party beacon, level change, plugin drop, legacy mode tag and custom flag flows passed.\n";
         return 0;
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';

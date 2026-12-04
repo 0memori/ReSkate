@@ -7,9 +7,11 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <format>
 #include <mutex>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace dingosdk::multiplayer {
@@ -127,6 +129,47 @@ Set judge(const Frame &frame) {
     return Set::fresh;
 }
 
+// A copier's attempt in `frame` (the handler ran it as not the setter's), beside the trick it had
+// to copy, so a copy the game judged failed shows which field differed.
+void log_copy(const Frame &frame) {
+    if (!frame.locals || !read<std::uint8_t>(frame.locals + guard_local) || read<std::int32_t>(frame.locals + index_local) == 0)
+        return;
+    static std::atomic<unsigned> logged{};
+    if (logged.fetch_add(1) >= 200) return;
+    const auto trick = read_trick(frame.locals + trick_local);
+    const auto handle = read<std::uint32_t>(frame.locals + handle_local);
+    std::optional<Trick> set;
+    {
+        auto &s = state();
+        std::lock_guard lock(s.mutex);
+        if (handle == s.handle && !s.tricks.empty()) set = s.tricks.back();
+    }
+    std::string verdict = "no set trick known here";
+    if (set) {
+        verdict.clear();
+        const auto differs = [&](bool different, const char *name) {
+            if (different) verdict += std::string(verdict.empty() ? "differs in " : ", ") + name;
+        };
+        differs(trick.scorable != set->scorable, "trick");
+        differs(trick.stance != set->stance, "stance");
+        differs(trick.direction != set->direction, "direction");
+        differs(trick.spins != set->spins, "spins");
+        differs(trick.held_flip != set->held_flip, "held flip");
+        differs(trick.late != set->late, "late");
+        differs(trick.held_category != set->held_category, "category");
+        if (verdict.empty()) verdict = "same as the set trick";
+        verdict += std::format(" (set: trick {:#x}, stance {}, direction {}, spins {}, held flip {:#x}, late {}, category {})",
+                               set->scorable, set->stance, set->direction, static_cast<std::int32_t>(set->spins),
+                               set->held_flip, set->late, set->held_category);
+    }
+    logging::log(logging::Level::info, logging::Channel::progression,
+                 "Throwdowns: S.K.A.T.E. copy attempt by player {:#x} in event {:#x}: landed {}, trick {:#x} (stance {}, "
+                 "direction {}, spins {}, held flip {:#x}, late {}, category {}); {}.",
+                 read<std::uint32_t>(frame.locals + active_local), handle, read<std::uint8_t>(frame.locals + landed_local),
+                 trick.scorable, trick.stance, trick.direction, static_cast<std::int32_t>(trick.spins), trick.held_flip,
+                 trick.late, trick.held_category, verdict);
+}
+
 std::uintptr_t index_of(const void *array, const void *value, const void *type, std::int32_t *out) {
     const auto result = state().original.load(std::memory_order_acquire)(array, value, type, out);
     try {
@@ -181,6 +224,7 @@ void skate_attempt_ran(Address base, Address vm) noexcept {
     try {
         const auto resource = vm ? read<Address>(vm + 0x38) : 0;
         if (!resource || read<std::uint32_t>(resource + 0x10) != graph_hash) return;
+        try { log_copy(frame_of(vm)); } catch (...) {}
         auto &s = state();
         {
             std::lock_guard lock(s.mutex);
