@@ -102,6 +102,7 @@ struct ThrowdownLocalAction {
         destroy_requested, // asked the server to destroy the queue `mmid`
         entered,           // its queue became an event with these participants (server ids)
         ended,             // the throwdown it was in ended or it left it
+        finished,          // its client entered the throwdown's end state: over for everyone, not left
         score,             // its running score in the current throwdown (Jam: PlayerScoreUpdated)
         row,               // its client wrote its own row on leaderboard `board` (Spot Battle)
         turn_ended,        // its turn ended (the client entered Local End Turn)

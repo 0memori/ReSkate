@@ -1626,6 +1626,13 @@ void observe_throwdown_send(std::uint32_t hash, Address type, Address payload) n
         throwdown_relay_local({ThrowdownLocalAction::Kind::quit});
         return;
     }
+    if (hash == event_force_destroy && multiplayer_session_active()) {
+        // The activity pause menu's Quit Match can end the event with ForceDestroyCurrentEvent
+        // instead of LeaveInProgressRequested. In a linked throwdown that is quitting it too: the
+        // other players resolve the local player's turns. (The relay's own destroy is injected.)
+        throwdown_relay_local({ThrowdownLocalAction::Kind::quit});
+        return;
+    }
     if (hash == event_host_exited) {
         try {
             ThrowdownLocalAction action{ThrowdownLocalAction::Kind::exited};

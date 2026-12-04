@@ -223,6 +223,10 @@ struct Relay {
     std::set<std::uint64_t> quit;       // participants who quit it (their turns resolve at once)
     // Participants who left the session during it: the virtual id they have in it here.
     std::map<std::uint64_t, std::uint32_t> departed;
+    // The last turn of each remote player that an attempt or turn end was replayed for, so a
+    // player who quits right after their attempt is not given a second, resolving miss for it.
+    std::map<std::uint64_t, std::int32_t> replayed;
+    bool finished{}; // the local client saw the running throwdown reach its end state
     std::vector<std::string> notices;   // for the local player's chat
     std::uint64_t spectating{};         // whose skater the turn camera follows
     Score own;
@@ -283,6 +287,13 @@ std::uint32_t virtual_id(const Relay &r, std::uint64_t player) {
     // A participant of the running throwdown who left the session keeps its id in it.
     const auto gone = r.departed.find(player);
     return gone != r.departed.end() ? gone->second : 0;
+}
+// The id `player` has in the running throwdown. A participant who left keeps the id they had
+// there even after reconnecting into another session slot (a new virtual id that the event
+// does not know): their resolved turns must still be replayed as theirs.
+std::uint32_t running_id(const Relay &r, std::uint64_t player) {
+    if (const auto gone = r.departed.find(player); gone != r.departed.end()) return gone->second;
+    return virtual_id(r, player);
 }
 // A server participant id back to the player: the local player or a relayed one.
 std::optional<std::uint64_t> player_of(const Relay &r, std::uint32_t id) {
@@ -419,7 +430,13 @@ void resolve_quit_turn(Relay &r, std::uint64_t player) {
     Remote entry{r.running_series == skate_mode ? Remote::What::attempt : Remote::What::turn_end, player};
     entry.value = r.turns[player];
     if (entry.value <= 0) return;
-    if (r.remote.size() < 512) r.remote.push_back(entry);
+    // Their own attempt (or turn end) for this turn was already replayed or is queued: that one
+    // decides the turn. A second, resolving one would count twice.
+    if (const auto done = r.replayed.find(player); done != r.replayed.end() && done->second >= entry.value) return;
+    const auto queued = std::any_of(r.remote.begin(), r.remote.end(), [&](const Remote &e) {
+        return e.player == player && e.what == entry.what && e.value == entry.value;
+    });
+    if (!queued && r.remote.size() < 512) r.remote.push_back(entry);
 }
 
 // The running throwdown is over for the local player (it ended, or they quit or were let go).
@@ -434,6 +451,8 @@ void end_running(Relay &r) {
     r.players.clear();
     r.quit.clear();
     r.departed.clear();
+    r.replayed.clear();
+    r.finished = false;
     r.own = {};
     if (r.hosted && r.hosted->started) r.hosted.reset();
     std::erase_if(r.mirrors, [](const auto &entry) { return entry.second.state == Mirror::State::started; });
@@ -475,6 +494,8 @@ void set_running(Relay &r, const Key &key, const std::string &series) {
     r.players.clear();
     r.quit.clear();
     r.departed.clear();
+    r.replayed.clear();
+    r.finished = false;
     r.own = {};
     if (const auto it = r.early.find(key); it != r.early.end())
         for (const auto &[player, value] : it->second) r.scores[player] = {value, true};
@@ -616,9 +637,20 @@ void on_local(Relay &r, ThrowdownLocalAction &a, std::uint64_t now) {
                 m.value = r.own.value;
                 send(r, m);
             }
-            note("the linked throwdown ended here.");
+            if (r.finished) {
+                note("the linked throwdown ended here.");
+            } else {
+                // The local server let the local player go before the throwdown reached its end
+                // (the pause menu's Quit Match, going out of bounds, a removal): the others must
+                // know, as for the Quit button, or they keep following and waiting on their turns.
+                send(r, message(Kind::leave, r.running->leader, r.running->id));
+                note("you left the linked throwdown before its end; the other players resolve your turns.");
+            }
         }
         end_running(r);
+        break;
+    case Local::finished:
+        if (r.running) r.finished = true;
         break;
     case Local::score:
         if (r.running && r.running_series == jam_mode) { r.own.value = a.score; r.own.dirty = true; }
@@ -664,7 +696,7 @@ void on_local(Relay &r, ThrowdownLocalAction &a, std::uint64_t now) {
             // timers and end would mix with the next throwdown's: end it, as one of them.
             for (const auto player : r.players)
                 if (player != r.local)
-                    if (const auto id = virtual_id(r, player); id && queue_throwdown_destroy_event(id)) break;
+                    if (const auto id = running_id(r, player); id && queue_throwdown_destroy_event(id)) break;
             end_running(r); // nothing more to follow, hide or replay here
         }
         break;
@@ -1259,7 +1291,9 @@ void update_peers(Relay &r, const ThrowdownRelayInput &in, std::uint64_t now) {
         // Gone in the middle of the running throwdown: the same as quitting it. Their id there
         // stays theirs, so their turns resolve as a quitter's.
         if (r.running && contains(r.players, player) && player != r.local) {
-            r.departed[player] = id;
+            // The first id is the one the event knows: a later slot change (they came back
+            // and left again) must not replace it.
+            r.departed.try_emplace(player, id);
             if (r.quit.insert(player).second) {
                 note("player {:#x} left the session during the linked throwdown.", player);
                 if (r.active == player) resolve_quit_turn(r, player);
@@ -1545,7 +1579,7 @@ void maintain(Relay &r, std::uint64_t now) {
             // so far, or an attempt whose turn has not started here) holds the rest.
             while (!r.remote.empty()) {
                 const auto &entry = r.remote.front();
-                const auto id = virtual_id(r, entry.player);
+                const auto id = running_id(r, entry.player);
                 bool done = !id; // its player left the session
                 if (id) switch (entry.what) {
                 case Remote::What::row: done = queue_throwdown_row(id, entry.board, entry.add, entry.value); break;
@@ -1563,6 +1597,7 @@ void maintain(Relay &r, std::uint64_t now) {
                     } else if (turn == entry.value) {
                         done = entry.what == Remote::What::attempt ? queue_throwdown_attempt(id, entry.add, entry.trick)
                                                                    : queue_throwdown_end_turn(id);
+                        if (done) r.replayed[entry.player] = entry.value;
                     } else if (r.remote_held_since && now - r.remote_held_since > attempt_wait_ms) {
                         note("player {:#x}'s {} for turn {} dropped: that turn never started here.", entry.player, what, entry.value);
                         done = true;

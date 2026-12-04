@@ -850,9 +850,13 @@ void complete_native_throwdown_parameters(Address vm) noexcept {
             const auto resource = vm ? read<Address>(vm + 0x38) : 0;
             switch (resource ? read<std::uint32_t>(resource + 0x10) : 0) {
             case 0x224de9ab: case 0xd373badf: case 0x2ea80cac: case 0x1d82a056: // Client*Throwdown.EnterEnd
-                if (realm() == client_realm && state().lifetime.ended())
+                if (realm() == client_realm && state().lifetime.ended()) {
                     logging::log(logging::Level::info, logging::Channel::progression,
                         "Throwdown: ended (graph {:#x}).", read<std::uint32_t>(resource + 0x10));
+                    // Reached its end, so the local player's removal that follows is not a
+                    // walk-out: the relay tells nobody to resolve their turns.
+                    throwdown_relay_local({ThrowdownLocalAction::Kind::finished});
+                }
                 break;
             default: break;
             }

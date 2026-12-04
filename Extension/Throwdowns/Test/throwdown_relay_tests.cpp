@@ -634,6 +634,59 @@ void alone_flow() {
           "The throwdown was not ended once the last other player quit too");
     end_session();
 }
+// Leaving a running throwdown by any way but its Quit button, and players who come back.
+void walkout_flow() {
+    const ThrowdownRelayInput three{me, {{leader, 3}, {other, 5}}, true, 91};
+    const auto has_leave = [](const std::vector<ThrowdownMessage> &out) {
+        return std::any_of(out.begin(), out.end(), [](const ThrowdownMessage &m) { return m.kind == Kind::leave; });
+    };
+    const auto turn_started = [](std::uint32_t id) {
+        ThrowdownLocalAction a{Local::turn_started};
+        a.player = id;
+        throwdown_relay_local(std::move(a));
+    };
+
+    // The local server lets the local player go before the end (pause menu, out of bounds):
+    // the others are told, as for the Quit button.
+    join_running_skate(three, true);
+    local(Local::ended);
+    check(has_leave(tick(three)), "Leaving a running throwdown without its Quit button was not relayed");
+    end_session();
+
+    // The throwdown reached its end: the removal that follows is not a walk-out.
+    join_running_skate(three, true);
+    local(Local::finished);
+    local(Local::ended);
+    check(!has_leave(tick(three)), "A throwdown that reached its end was relayed as a leave");
+    end_session();
+
+    // A player quits right after their own attempt was replayed: that attempt decides their
+    // turn, and no resolving miss is added for it.
+    join_running_skate(three, true);
+    turn_started(0x303);
+    auto attempt = make(Kind::attempt, leader, 0x50);
+    attempt.value = 1; attempt.add = true; attempt.trick[0] = 0xa1;
+    receive(leader, attempt);
+    tick(three);
+    receive(leader, make(Kind::leave, leader, 0x50));
+    tick(three);
+    check(count("landed") == 1 && count("missed") == 0,
+          "A player who quit after their attempt was given a second, resolving miss for that turn");
+    end_session();
+
+    // A player drops out and reconnects into another session slot: their turns still resolve
+    // under the id they have in the event, not their new slot's.
+    join_running_skate(three, true);
+    const ThrowdownRelayInput gone{me, {{leader, 3}}, true, 91};
+    tick(gone);
+    const ThrowdownRelayInput back{me, {{leader, 3}, {other, 6}}, true, 91};
+    tick(back);
+    turn_started(0x305);
+    tick(back);
+    check(count("missed") == 1 && find("missed")->id == 0x305,
+          "A player who reconnected into another slot had their turn resolved under the wrong id");
+    end_session();
+}
 // Coop challenges: a start near other players invites them; attempts and leaves are replayed.
 void challenge_flow() {
     // The local player leads: another player 20 m away, a third far off.
@@ -1054,13 +1107,14 @@ int main() {
         grouped_number_checks();
         skate_flow();
         alone_flow();
+        walkout_flow();
         challenge_flow();
         beacon_flow();
         level_change_flow();
         plugin_host_flow();
         legacy_mode_tags_are_ignored();
         custom_flag_flow();
-        std::cout << "Throwdown relay: guest, leader, removal, Spot Battle, S.K.A.T.E., last-player, coop challenge, party beacon, level change, plugin drop, legacy mode tag and custom flag flows passed.\n";
+        std::cout << "Throwdown relay: guest, leader, removal, Spot Battle, S.K.A.T.E., last-player, walk-out, coop challenge, party beacon, level change, plugin drop, legacy mode tag and custom flag flows passed.\n";
         return 0;
     } catch (const std::exception &e) {
         std::cerr << e.what() << '\n';
