@@ -47,6 +47,14 @@ bool turn_based(std::string_view series) { return series == spot_battle_mode || 
 // A remote attempt waits for that player's turn to start here; one still waiting after this
 // long belongs to a turn this machine never gives them.
 constexpr std::uint64_t attempt_wait_ms = 20000;
+// S.K.A.T.E. turn timers: every server times every turn, and a turn one server ran out while
+// its owner's server took a late attempt ends up decided both ways (the rounds part, and every
+// later attempt lands in another turn). So the owner decides: a local turn with nothing
+// submitted this long before the drop's Duration runs out is called a miss here and relayed,
+// before any other server's own timer can run out on it. Durations outside the host's
+// selectable range are not trusted (the servers' timers then decide, as before).
+constexpr std::uint64_t own_turn_margin_ms = 3000;
+constexpr std::int32_t turn_seconds_least = 10, turn_seconds_most = 60;
 constexpr std::uint64_t offer_interval_ms = 10000, score_interval_ms = 250, gone_forget_ms = 60000;
 // A copy whose spawn is never answered is given up after this long, so the next can be tried;
 // its leader's following offers wait spawn_refused_ms. A leader's repeated coop challenge starts
@@ -227,6 +235,11 @@ struct Relay {
     // player who quits right after their attempt is not given a second, resolving miss for it.
     std::map<std::uint64_t, std::int32_t> replayed;
     bool finished{}; // the local client saw the running throwdown reach its end state
+    // S.K.A.T.E.: the running drop's turn timer (0: unknown), when the local player's current
+    // turn started (0: it is not their turn), and whether that turn's attempt has gone out.
+    std::int32_t turn_seconds{};
+    std::uint64_t own_turn_at{};
+    bool own_turn_sent{}, own_turn_called{}; // called: the relay ended it as a miss itself
     std::vector<std::string> notices;   // for the local player's chat
     std::uint64_t spectating{};         // whose skater the turn camera follows
     Score own;
@@ -453,6 +466,9 @@ void end_running(Relay &r) {
     r.departed.clear();
     r.replayed.clear();
     r.finished = false;
+    r.turn_seconds = 0;
+    r.own_turn_at = 0;
+    r.own_turn_sent = r.own_turn_called = false;
     r.own = {};
     if (r.hosted && r.hosted->started) r.hosted.reset();
     std::erase_if(r.mirrors, [](const auto &entry) { return entry.second.state == Mirror::State::started; });
@@ -482,9 +498,23 @@ bool end_alone(Relay &r) {
     return true;
 }
 
-void set_running(Relay &r, const Key &key, const std::string &series) {
+void set_running(Relay &r, const Key &key, const std::string &series, const std::vector<std::uint8_t> &settings) {
     r.running = key;
     r.running_series = series;
+    r.turn_seconds = 0;
+    r.own_turn_at = 0;
+    r.own_turn_sent = r.own_turn_called = false;
+    if (series == skate_mode) {
+        const auto seconds = throwdown_settings_duration(settings);
+        if (seconds && *seconds >= turn_seconds_least && *seconds <= turn_seconds_most) {
+            r.turn_seconds = *seconds;
+            note("S.K.A.T.E. turns last {} s here; a local turn with nothing submitted {} s before that is called a miss.",
+                 *seconds, own_turn_margin_ms / 1000);
+        } else {
+            note("S.K.A.T.E. turn timer unknown ({}); every server's own timer decides turns that run out.",
+                 seconds ? std::to_string(*seconds) + " s" : std::string("unreadable"));
+        }
+    }
     r.scores.clear();
     r.remote.clear();
     r.turns.clear();
@@ -613,7 +643,7 @@ void on_local(Relay &r, ThrowdownLocalAction &a, std::uint64_t now) {
             if (!ours) continue;
             m.state = Mirror::State::started;
             m.start.reset();
-            set_running(r, key, m.series);
+            set_running(r, key, m.series, m.settings);
             set_players(r, players);
             note("your copy of a linked {} started with {} player(s).", m.series, players.size());
             return;
@@ -623,7 +653,7 @@ void on_local(Relay &r, ThrowdownLocalAction &a, std::uint64_t now) {
             send_start(r, players);
             r.hosted->started = true;
             if (r.hosted->relayed) {
-                set_running(r, {r.local, r.hosted->id}, r.hosted->series);
+                set_running(r, {r.local, r.hosted->id}, r.hosted->series, r.hosted->settings);
                 set_players(r, players);
             }
         }
@@ -675,9 +705,20 @@ void on_local(Relay &r, ThrowdownLocalAction &a, std::uint64_t now) {
         break;
     case Local::turn_started:
         if (r.running) {
+            // The local server moved on from a local turn that sent nothing (its own timer ended it):
+            // the others fail that turn the same way, whatever their timers did.
+            if (r.running_series == skate_mode && r.own_turn_at && !r.own_turn_sent && r.turns[r.local] > 0) {
+                auto m = message(Kind::attempt, r.running->leader, r.running->id);
+                m.value = r.turns[r.local]; m.add = false;
+                send(r, m);
+                note("own S.K.A.T.E. turn {} ended here with nothing submitted; sent as a miss.", m.value);
+            }
             const auto player = player_of(r, a.player);
             r.active = player.value_or(0);
             if (player) ++r.turns[*player];
+            const bool own = player && *player == r.local;
+            r.own_turn_at = own ? std::max<std::uint64_t>(now, 1) : 0;
+            r.own_turn_sent = r.own_turn_called = false;
             if (player && r.quit.contains(*player)) resolve_quit_turn(r, *player);
         }
         break;
@@ -705,9 +746,15 @@ void on_local(Relay &r, ThrowdownLocalAction &a, std::uint64_t now) {
         // rest, e.g. a wipeout while watching); each one is replayed in that same turn.
         if (r.running && r.running_series == skate_mode && a.player && a.player == local_native_player_id() &&
             r.turns[r.local] > 0) {
+            if (r.own_turn_called) {
+                // Too late: this turn was already called a miss here and everywhere.
+                note("own S.K.A.T.E. attempt for turn {} came after the turn was called a miss; not sent.", r.turns[r.local]);
+                break;
+            }
             auto m = message(Kind::attempt, r.running->leader, r.running->id);
             m.value = r.turns[r.local]; m.add = a.add; m.trick = a.trick;
             send(r, m);
+            r.own_turn_sent = true;
             note("own S.K.A.T.E. attempt ({}) sent for turn {}.", a.add ? "landed" : "missed", m.value);
         }
         break;
@@ -715,11 +762,14 @@ void on_local(Relay &r, ThrowdownLocalAction &a, std::uint64_t now) {
         if (r.running && r.running_series == skate_mode)
             if (const auto player = player_of(r, a.player)) {
                 const auto turn = r.turns[*player];
-                if (*player == r.local && turn > 0) {
+                if (*player == r.local && turn > 0 && r.own_turn_called) {
+                    // Already called a miss and relayed before the timer got there.
+                } else if (*player == r.local && turn > 0) {
                     // Out of time with nothing submitted: the others fail this turn the same way.
                     auto m = message(Kind::attempt, r.running->leader, r.running->id);
                     m.value = turn; m.add = false;
                     send(r, m);
+                    r.own_turn_sent = true;
                     note("own S.K.A.T.E. turn {} ran out of time; sent as a miss.", turn);
                 } else if (*player != r.local) {
                     r.timer_failed[*player] = turn;
@@ -1574,6 +1624,19 @@ void maintain(Relay &r, std::uint64_t now) {
                         static std::atomic<unsigned> logged{};
                         if (logged.fetch_add(1) < 40) note("player {:#x}'s total {} queued for its row (id {:#x}).", player, score.value, id);
                     }
+            // The owner decides its own turn's timeout: called a miss here, and relayed, before
+            // the other servers' timers (started about when this one was) can run out on it.
+            if (r.running_series == skate_mode && r.turn_seconds && r.own_turn_at && !r.own_turn_sent &&
+                r.active == r.local && r.turns[r.local] > 0 &&
+                now - r.own_turn_at + own_turn_margin_ms >= static_cast<std::uint64_t>(r.turn_seconds) * 1000)
+                if (const auto id = local_native_player_id(); id && queue_throwdown_attempt(id, false, {})) {
+                    auto m = message(Kind::attempt, r.running->leader, r.running->id);
+                    m.value = r.turns[r.local]; m.add = false;
+                    send(r, m);
+                    r.own_turn_sent = r.own_turn_called = true;
+                    note("own S.K.A.T.E. turn {} called a miss {} ms in (turn timer {} s): nothing was submitted.",
+                         m.value, now - r.own_turn_at, r.turn_seconds);
+                }
             // Rows add up, attempts decide letters and turn ends follow both, so they are
             // replayed strictly in order; one that cannot go yet (no leaderboard or event handle
             // so far, or an attempt whose turn has not started here) holds the rest.

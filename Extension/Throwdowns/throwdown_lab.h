@@ -117,4 +117,7 @@ std::optional<ChallengeCelebration> take_challenge_celebration() noexcept;
 // Skate_SubmitAttempt as `player` (their client's own verdict and trick record, bit-exact).
 // False while the running event's handle is unknown.
 bool queue_throwdown_attempt(std::uint32_t player, bool landed, const std::array<std::uint8_t, 28> &trick) noexcept;
+// The Duration (seconds) in a drop's settings stream, as the host's HostSet carried it: the turn
+// timer of a turn-based throwdown. Nothing when the stream or its type cannot be read here.
+std::optional<std::int32_t> throwdown_settings_duration(const std::vector<std::uint8_t> &settings) noexcept;
 }

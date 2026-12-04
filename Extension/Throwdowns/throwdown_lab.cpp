@@ -510,8 +510,9 @@ std::string describe_params(Address type, Address value) {
     std::array<float, 3> spawn{};
     if (const auto f = find_field(type, field_spawn); f && f->size >= 12) memory::read(value + f->offset, spawn);
     const auto party = find_field(type, field_party_only);
-    return std::format("series {} max players {} host {} party-only {} at ({:.1f}, {:.1f}, {:.1f})", text(field_series),
-        u32(field_max_players), u32(field_host), party ? read<std::uint8_t>(value + party->offset) : 0,
+    return std::format("series {} max players {} host {} party-only {} duration {} at ({:.1f}, {:.1f}, {:.1f})",
+        text(field_series), u32(field_max_players), u32(field_host),
+        party ? read<std::uint8_t>(value + party->offset) : 0, static_cast<std::int32_t>(u32(field_duration)),
         spawn[0], spawn[1], spawn[2]);
 }
 
@@ -2403,6 +2404,40 @@ bool queue_throwdown_attempt(std::uint32_t player, bool landed, const std::array
     job.flag = landed;
     job.trick = trick;
     return queue_relay_job(std::move(job), event_skate_submit);
+}
+std::optional<std::int32_t> throwdown_settings_duration(const std::vector<std::uint8_t>& settings) noexcept {
+    if (settings.empty()) return std::nullopt;
+    profile_runtime::PreserveError preserve;
+    try {
+        // The stream is the queue parameters struct: HostSet's Params on the host's machine,
+        // DebugSpawn's Parameters (same type) where the relay spawned the copy.
+        Address params{};
+        if (const auto host_set = type_of(event_host_set))
+            if (const auto p = find_field(host_set, field_params); p && p->kind == kind_struct) params = p->type;
+        if (!params)
+            if (const auto spawn = type_of(event_debug_spawn))
+                if (const auto p = find_field(spawn, field_parameters); p && p->kind == kind_struct) params = p->type;
+        if (!params) return std::nullopt;
+        StreamReader in{settings};
+        const auto record = view_type(params).record;
+        const auto count = read<std::uint16_t>(record + 0x2a);
+        const auto fields = read<Address>(record + 0x60);
+        if (count > 96 || (count && !fields)) return std::nullopt;
+        for (unsigned i = 0; i < count; ++i) {
+            const auto entry = fields + i * 0x18;
+            const auto field_type = read<Address>(entry + 0x10);
+            if (read<std::uint32_t>(entry) == field_duration) {
+                const auto type = view_type(field_type);
+                if (type.kind == kind_struct || type.kind == kind_string || type.kind == kind_array || type.size != 4)
+                    return std::nullopt;
+                std::int32_t value{};
+                std::memcpy(&value, in.take(4), 4);
+                return value;
+            }
+            skip_value(field_type, in, 1);
+        }
+    } catch (...) {}
+    return std::nullopt;
 }
 bool queue_challenge_start(const std::string& series, const std::string& id, bool contest) noexcept {
     try {
