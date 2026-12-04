@@ -143,8 +143,8 @@ bool queue_throwdown_end_turn(std::uint32_t player) noexcept {
     calls.push_back({"end turn", {}, player});
     return true;
 }
-std::optional<std::int32_t> test_turn_seconds; // the Duration the next drop's settings carry
-std::optional<std::int32_t> throwdown_settings_duration(const std::vector<std::uint8_t> &) noexcept {
+std::optional<std::int32_t> test_turn_seconds; // the turn timer the next drop's settings carry
+std::optional<std::int32_t> throwdown_settings_turn_seconds(std::string_view, const std::vector<std::uint8_t> &) noexcept {
     return test_turn_seconds;
 }
 } // namespace dingosdk::multiplayer

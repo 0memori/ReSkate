@@ -601,6 +601,11 @@ Address build_mode_parameters(Address base, Address& array) {
 }
 }
 
+std::optional<float> throwdown_mode_parameter_default(std::string_view mode, std::string_view parameter) noexcept {
+    for (const auto& record : mode_parameters)
+        if (mode == record.mode && parameter == record.parameter) return record.fallback;
+    return std::nullopt;
+}
 std::uint32_t local_native_player_id() noexcept {
     profile_runtime::PreserveError preserve;
     try { return active() ? sole_offline_player_id() : 0; } catch (...) { return 0; }

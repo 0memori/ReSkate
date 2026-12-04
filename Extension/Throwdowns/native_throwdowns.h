@@ -1,5 +1,7 @@
 #pragma once
 #include <cstdint>
+#include <optional>
+#include <string_view>
 
 namespace dingosdk::multiplayer {
 // Offline stand-ins for the answers throwdowns normally get from the backend
@@ -24,6 +26,9 @@ bool consume_match_marker_expression(std::uintptr_t vm,std::uint32_t pc) noexcep
 // or zero. This is NOT the native client PlayerId used by activity UI getters;
 // native client PlayerId zero is valid and is resolved separately.
 std::uint32_t local_native_player_id() noexcept;
+// The default the offline mode parameters give `parameter` of `mode` (as the backend served
+// it), which a drop uses when its host chose nothing else; nothing for one they do not list.
+std::optional<float> throwdown_mode_parameter_default(std::string_view mode, std::string_view parameter) noexcept;
 // True from the moment the local player creates or joins a throwdown until it
 // ends, is left or destroyed. Retail mirrors this onto UIPlayerInfo, where the
 // throwdown Quit action reads it; offline the SDK owns that record.

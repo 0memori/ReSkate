@@ -236,6 +236,7 @@ struct Relay {
     std::int32_t turn_seconds{};
     std::uint64_t own_turn_at{};
     bool own_turn_sent{}, own_turn_called{}; // called: the relay ended it as a miss itself
+    std::optional<std::array<float, 3>> own_turn_spot; // where that turn's teleport put the skater
     std::vector<std::string> notices;   // for the local player's chat
     std::uint64_t spectating{};         // whose skater the turn camera follows
     Score own;
@@ -486,7 +487,7 @@ void set_running(Relay &r, const Key &key, const std::string &series, const std:
     r.own_turn_at = 0;
     r.own_turn_sent = r.own_turn_called = false;
     if (series == skate_mode) {
-        const auto seconds = throwdown_settings_duration(settings);
+        const auto seconds = throwdown_settings_turn_seconds(series, settings);
         if (seconds && *seconds >= turn_seconds_least && *seconds <= turn_seconds_most) {
             r.turn_seconds = *seconds;
             note("S.K.A.T.E. turns last {} s here; a local turn with nothing submitted {} s before that is called a miss.",
@@ -687,6 +688,7 @@ void on_local(Relay &r, ThrowdownLocalAction &a, std::uint64_t now) {
             const bool own = player && *player == r.local;
             r.own_turn_at = own ? std::max<std::uint64_t>(now, 1) : 0;
             r.own_turn_sent = r.own_turn_called = false;
+            r.own_turn_spot.reset();
             if (player && r.quit.contains(*player)) resolve_quit_turn(r, *player);
         }
         break;
@@ -723,7 +725,14 @@ void on_local(Relay &r, ThrowdownLocalAction &a, std::uint64_t now) {
             m.value = r.turns[r.local]; m.add = a.add; m.trick = a.trick;
             send(r, m);
             r.own_turn_sent = true;
-            note("own S.K.A.T.E. attempt ({}) sent for turn {}.", a.add ? "landed" : "missed", m.value);
+            // Where it ended, for attempts the game failed though the trick was landed: out of the area?
+            std::string where;
+            if (r.position && r.own_turn_spot) {
+                float d2{};
+                for (int k = 0; k < 3; ++k) d2 += ((*r.position)[k] - (*r.own_turn_spot)[k]) * ((*r.position)[k] - (*r.own_turn_spot)[k]);
+                where = std::format(" {:.1f} m from where the turn started, {} ms in", std::sqrt(d2), now - r.own_turn_at);
+            }
+            note("own S.K.A.T.E. attempt ({}) sent for turn {}{}.", a.add ? "landed" : "missed", m.value, where);
         }
         break;
     case Local::timer_failed:
@@ -1590,6 +1599,8 @@ void maintain(Relay &r, std::uint64_t now) {
                         static std::atomic<unsigned> logged{};
                         if (logged.fetch_add(1) < 40) note("player {:#x}'s total {} queued for its row (id {:#x}).", player, score.value, id);
                     }
+            // Once the turn's teleport has settled: where the local turn starts from.
+            if (r.own_turn_at && !r.own_turn_spot && r.position && now - r.own_turn_at >= 1500) r.own_turn_spot = r.position;
             // The owner decides its own turn's timeout: called a miss here, and relayed, before
             // the other servers' timers (started about when this one was) can run out on it.
             if (r.running_series == skate_mode && r.turn_seconds && r.own_turn_at && !r.own_turn_sent &&

@@ -26,6 +26,7 @@
 #include "Engine/Core/Platform/clock.h"
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <algorithm>
@@ -510,9 +511,11 @@ std::string describe_params(Address type, Address value) {
     std::array<float, 3> spawn{};
     if (const auto f = find_field(type, field_spawn); f && f->size >= 12) memory::read(value + f->offset, spawn);
     const auto party = find_field(type, field_party_only);
-    return std::format("series {} max players {} host {} party-only {} duration {} at ({:.1f}, {:.1f}, {:.1f})",
+    float bounds{};
+    if (const auto f = find_field(type, field_bounds_scale); f && f->size == 4) bounds = read<float>(value + f->offset);
+    return std::format("series {} max players {} host {} party-only {} duration {} bounds scale {:g} at ({:.1f}, {:.1f}, {:.1f})",
         text(field_series), u32(field_max_players), u32(field_host),
-        party ? read<std::uint8_t>(value + party->offset) : 0, static_cast<std::int32_t>(u32(field_duration)),
+        party ? read<std::uint8_t>(value + party->offset) : 0, static_cast<std::int32_t>(u32(field_duration)), bounds,
         spawn[0], spawn[1], spawn[2]);
 }
 
@@ -2398,7 +2401,56 @@ bool queue_throwdown_attempt(std::uint32_t player, bool landed, const std::array
     job.trick = trick;
     return queue_relay_job(std::move(job), event_skate_submit);
 }
-std::optional<std::int32_t> throwdown_settings_duration(const std::vector<std::uint8_t>& settings) noexcept {
+namespace {
+// What one value of a settings stream holds: its strings and 4-byte scalars, in stream order.
+struct StreamValues { std::vector<std::string> strings; std::vector<std::uint32_t> words; };
+void collect_value(Address object, StreamReader& in, unsigned depth, StreamValues& out) {
+    if (depth > 8) throw std::runtime_error("Throwdown lab: stream deeper than expected");
+    const auto type = view_type(object);
+    switch (type.kind) {
+    case kind_struct: {
+        const auto count = read<std::uint16_t>(type.record + 0x2a);
+        const auto fields = read<Address>(type.record + 0x60);
+        if (count > 96 || (count && !fields)) throw std::runtime_error("Throwdown lab: struct layout differs");
+        for (unsigned i = 0; i < count; ++i) collect_value(read<Address>(fields + i * 0x18 + 0x10), in, depth + 1, out);
+        return;
+    }
+    case kind_string: {
+        const auto size = in.u16();
+        const auto* chars = in.take(size);
+        out.strings.emplace_back(reinterpret_cast<const char*>(chars), size);
+        return;
+    }
+    case kind_array: {
+        const auto count = in.u16();
+        const auto element = read<Address>(type.record + 0x30);
+        for (std::size_t i = 0; i < count; ++i) collect_value(element, in, depth + 1, out);
+        return;
+    }
+    case kind_reference: return;
+    default: {
+        const auto* bytes = in.take(type.size);
+        if (type.size == 4) {
+            std::uint32_t word{};
+            std::memcpy(&word, bytes, 4);
+            out.words.push_back(word);
+        }
+    }
+    }
+}
+bool same_name(std::string_view a, std::string_view b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+        return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+    });
+}
+// A turn timer the host can pick: 10 to 60 seconds, as the mode parameters allow.
+std::optional<std::int32_t> turn_seconds_of(double value) {
+    if (!std::isfinite(value) || value < 10 || value > 60) return std::nullopt;
+    return static_cast<std::int32_t>(std::lround(value));
+}
+}
+std::optional<std::int32_t> throwdown_settings_turn_seconds(std::string_view series,
+                                                           const std::vector<std::uint8_t>& settings) noexcept {
     if (settings.empty()) return std::nullopt;
     profile_runtime::PreserveError preserve;
     try {
@@ -2411,24 +2463,78 @@ std::optional<std::int32_t> throwdown_settings_duration(const std::vector<std::u
             if (const auto spawn = type_of(event_debug_spawn))
                 if (const auto p = find_field(spawn, field_parameters); p && p->kind == kind_struct) params = p->type;
         if (!params) return std::nullopt;
+        constexpr std::uint32_t field_toggles = 1330235344U, field_additional = 350847324U;
         StreamReader in{settings};
         const auto record = view_type(params).record;
         const auto count = read<std::uint16_t>(record + 0x2a);
         const auto fields = read<Address>(record + 0x60);
         if (count > 96 || (count && !fields)) return std::nullopt;
+        std::optional<std::int32_t> duration, named;
+        std::size_t listed{};
+        bool lists_read{};
+        std::string text;
         for (unsigned i = 0; i < count; ++i) {
             const auto entry = fields + i * 0x18;
+            const auto hash = read<std::uint32_t>(entry);
             const auto field_type = read<Address>(entry + 0x10);
-            if (read<std::uint32_t>(entry) == field_duration) {
-                const auto type = view_type(field_type);
-                if (type.kind == kind_struct || type.kind == kind_string || type.kind == kind_array || type.size != 4)
-                    return std::nullopt;
+            const auto type = view_type(field_type);
+            if (hash == field_duration && type.kind != kind_struct && type.kind != kind_string && type.kind != kind_array &&
+                type.size == 4) {
                 std::int32_t value{};
                 std::memcpy(&value, in.take(4), 4);
-                return value;
+                duration = value;
+            } else if ((hash == field_toggles || hash == field_additional) && type.kind == kind_array) {
+                // The host's choices beyond the fixed fields, one element each. Their layout is read
+                // by content: a parameter's name beside its value (a float, an integer or text).
+                const auto elements = in.u16();
+                const auto element = read<Address>(type.record + 0x30);
+                lists_read = true;
+                listed += elements;
+                text += hash == field_toggles ? " toggles [" : " additional [";
+                for (std::size_t e = 0; e < elements; ++e) {
+                    StreamValues values;
+                    collect_value(element, in, 2, values);
+                    bool turn{};
+                    if (text.size() < 900) text += e ? ", {" : "{";
+                    for (const auto& s : values.strings) {
+                        turn = turn || same_name(s, "TurnDuration");
+                        if (text.size() < 900) text += "\"" + s.substr(0, 40) + "\" ";
+                    }
+                    for (const auto word : values.words) {
+                        float as_float{};
+                        std::memcpy(&as_float, &word, 4);
+                        if (text.size() < 900) text += std::format("{:#x}={:g} ", word, as_float);
+                    }
+                    if (text.size() < 900) text += "}";
+                    if (!turn || named) continue;
+                    for (const auto word : values.words) {
+                        float as_float{};
+                        std::memcpy(&as_float, &word, 4);
+                        if (!named) named = turn_seconds_of(as_float);
+                        if (!named) named = turn_seconds_of(static_cast<std::int32_t>(word));
+                    }
+                    for (const auto& s : values.strings) {
+                        double number{};
+                        const auto parsed = std::from_chars(s.data(), s.data() + s.size(), number);
+                        if (!named && parsed.ec == std::errc{} && parsed.ptr == s.data() + s.size()) named = turn_seconds_of(number);
+                    }
+                }
+                text += "]";
+            } else {
+                skip_value(field_type, in, 1);
             }
-            skip_value(field_type, in, 1);
         }
+        // The host's own choice; else the Duration, where a mode keeps its turn timer there; else,
+        // with nothing chosen at all, the default the mode parameters give.
+        auto seconds = named;
+        if (!seconds && duration) seconds = turn_seconds_of(*duration);
+        if (!seconds && lists_read && !listed)
+            if (const auto fallback = throwdown_mode_parameter_default(series, "TurnDuration")) seconds = turn_seconds_of(*fallback);
+        logging::log(logging::Level::info, logging::Channel::progression,
+            "Throwdown lab: {} settings: duration {},{}; turn timer {}.", series,
+            duration ? std::to_string(*duration) : std::string("unread"), text.empty() ? std::string(" no parameter lists") : text,
+            seconds ? std::to_string(*seconds) + " s" : std::string("not found"));
+        return seconds;
     } catch (...) {}
     return std::nullopt;
 }
