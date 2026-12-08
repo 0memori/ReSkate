@@ -166,6 +166,31 @@ int main() {
         expect(drawn({{"a", true, false, 600}, {"b", true, true, 500}}) == "b", "its data does not fit in what the others leave: it waits");
         // Two waiting, one place: the first in the order takes it.
         expect(drawn({{"a"}, {"b"}, {"c"}, {"d", true, false}, {"e", true, false}}) == "abcd", "one place: the first waiting one takes it");
+        // The review (2026-12-07): A and B each use 256 KiB of a 512 KiB pool. A stops, C takes its room;
+        // A is turned back on. B and C keep drawing, A waits (and the menu says NO ROOM), and once C stops,
+        // A comes back. Each step keeps the places the one before it gave, as world_shader.cpp's place() does.
+        {
+            constexpr std::size_t kib = 1024, pool = 512 * kib;
+            std::vector<One> layers{{"a", true, true, 256 * kib}, {"b", true, true, 256 * kib}, {"c", false, false, 256 * kib}};
+            const auto step = [&] {
+                const auto places = take_places(layers, 4, pool, live, placed, room);
+                std::string out;
+                for (std::size_t i = 0; i < layers.size(); ++i) {
+                    layers[i].placed = places[i];
+                    if (places[i]) out += layers[i].owner;
+                }
+                return out;
+            };
+            expect(step() == "ab", "A and B fill the pool");
+            layers[0].live = false;
+            layers[2].live = true;
+            expect(step() == "bc", "A stopped: C takes its room");
+            layers[0].live = true;
+            expect(step() == "bc", "A on again: B and C keep drawing, A waits for room");
+            expect(step() == "bc", "and keeps waiting, the order not changing it");
+            layers[2].live = false;
+            expect(step() == "ab", "C stopped: A comes back");
+        }
     }
     if (failures) std::printf("%d failed\n", failures);
     else std::printf("shader layers: all passed\n");
