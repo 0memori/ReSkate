@@ -234,6 +234,8 @@ void apply_local_connection_timeouts() {
 void apply_streaming_settings() {
     static int attempts = 0;
     static ULONGLONG next_attempt = 0;
+    static std::array<bool, 3> applied{};
+    static std::string results;
     if (attempts >= 120) return;
     const auto now = GetTickCount64();
     if (now < next_attempt) return;
@@ -248,7 +250,7 @@ void apply_streaming_settings() {
                 {"TextureStreaming.MaxFrameTextureCreateCount", "16"},
                 {"TextureStreaming.MaxFrameTextureCreateSize", "12"},
             }};
-        } else if (threads > 0 && threads <= 8) {
+        } else if (threads == 0 || threads <= 8) {
             settings = {{
                 {"MeshStreaming.MaxPendingLoadCount", "12"},
                 {"TextureStreaming.MaxFrameTextureCreateCount", "32"},
@@ -261,19 +263,22 @@ void apply_streaming_settings() {
                 {"TextureStreaming.MaxFrameTextureCreateSize", "32"},
             }};
         }
-        bool any_ok = false;
-        std::string results;
-        for (const auto& [name, value] : settings) {
-            const auto result = dingosdk::change_named_setting(name, value, false);
-            if (!result.starts_with("error: ")) {
-                any_ok = true;
+        bool pending = false;
+        for (std::size_t i = 0; i < settings.size(); ++i) {
+            if (applied[i]) continue;
+            const auto result = dingosdk::change_named_setting(settings[i].first, settings[i].second, false);
+            if (result.starts_with("error: ")) {
+                pending = true;
+            } else {
+                applied[i] = true;
                 results += (results.empty() ? "" : " | ") + result;
             }
         }
-        if (any_ok || ++attempts == 120) {
+        if (!pending || ++attempts == 120) {
             attempts = 120;
             if (!results.empty())
-                dingosdk::logging::log(dingosdk::logging::Level::info, dingosdk::logging::Channel::runtime,
+                dingosdk::logging::log(pending ? dingosdk::logging::Level::warning : dingosdk::logging::Level::info,
+                    dingosdk::logging::Channel::runtime,
                     "Streaming catch-up settings ({} threads{}): {}",
                     threads, macos_wine ? ", macOS Wine" : "", results);
         }

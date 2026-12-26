@@ -46,9 +46,16 @@ bool walks_as_blocks(std::span<const std::byte> encoded, std::uint64_t expected_
     std::size_t at{};
     const auto byte = [&](std::size_t i) { return std::to_integer<std::uint32_t>(encoded[at + i]); };
     while (at + 8 <= encoded.size()) {
+        const auto usesDictionary = byte(0) != 0;
         const auto decodedSize = (byte(1) << 16) | (byte(2) << 8) | byte(3);
-        const auto encodedSize = ((byte(5) & 15) << 16) | (byte(6) << 8) | byte(7);
+        const auto compression = byte(4) & 0x7Fu;
+        const auto encodedSize = ((byte(5) & 0x0Fu) << 16) | (byte(6) << 8) | byte(7);
         if (!decodedSize || encodedSize > encoded.size() - at - 8) return false;
+        if (compression == 0x00 && encodedSize != decodedSize) return false;
+        if (compression == 0x0F && usesDictionary) return false;
+        if (compression != 0x00 && compression != 0x02 && compression != 0x09 && compression != 0x0F &&
+            compression != 0x11 && compression != 0x15 && compression != 0x19)
+            return false;
         at += 8 + encodedSize;
         decoded += decodedSize;
     }
@@ -107,6 +114,7 @@ StreamedTextures stream_resident_textures(const CasStore& store, const fs::path&
         return found == chunkAt->end() ? manifest.chunks.end() : manifest.chunks.begin() + static_cast<std::ptrdiff_t>(found->second);
     };
     std::optional<std::map<fb::Guid, std::size_t>> chunkRefs;
+    bool chunkRefsIncomplete{};
     const auto shared_chunk = [&](const fb::Guid& guid) {
         if (!chunkRefs) {
             chunkRefs.emplace();
@@ -118,9 +126,12 @@ StreamedTextures stream_resident_textures(const CasStore& store, const fs::path&
                     const auto raw = fb::decode_cas(store.read(root, files[resAt + i].location, files[resAt + i].offset, files[resAt + i].size), {gameRoot});
                     const auto tex = fb::read_texture_header(raw, r.resourceMeta);
                     ++(*chunkRefs)[tex.chunk];
-                } catch (const std::exception&) {}
+                } catch (const std::exception&) {
+                    chunkRefsIncomplete = true;
+                }
             }
         }
+        if (chunkRefsIncomplete) return true;
         const auto found = chunkRefs->find(guid);
         return found != chunkRefs->end() && found->second > 1;
     };

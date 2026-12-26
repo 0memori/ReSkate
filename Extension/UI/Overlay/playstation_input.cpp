@@ -41,7 +41,6 @@ struct Pads {
     std::vector<std::wstring> known_paths;
     std::vector<std::unique_ptr<Pad>> pending_open;
     ULONGLONG next_scan{};
-    unsigned generation{};
     // Readers set `wake` when a scan is due and `reader_wake` when new pads arrive.
     HANDLE wake{};
     HANDLE reader_wake{};
@@ -154,7 +153,6 @@ void scan(Pads& p) {
             if (std::find(p.known_paths.begin(), p.known_paths.end(), pad->path) != p.known_paths.end()) continue;
             p.known_paths.push_back(pad->path);
             p.pending_open.push_back(std::move(pad));
-            ++p.generation;
         }
         reader_wake = p.reader_wake;
     }
@@ -181,14 +179,16 @@ void publish_snapshot(Pads& p, const std::vector<std::unique_ptr<Pad>>& open, un
 DWORD WINAPI reader(void* parameter) noexcept {
     auto& p = *static_cast<Pads*>(parameter);
     std::vector<std::unique_ptr<Pad>> open;
+    unsigned generation{};
     for (;;) {
-        unsigned generation{};
         try {
             {
                 std::lock_guard lock(p.mutex);
-                for (auto& pad : p.pending_open) open.push_back(std::move(pad));
-                p.pending_open.clear();
-                generation = p.generation;
+                if (!p.pending_open.empty()) {
+                    for (auto& pad : p.pending_open) open.push_back(std::move(pad));
+                    p.pending_open.clear();
+                    ++generation;
+                }
             }
             std::vector<std::wstring> disconnected;
             for (auto it = open.begin(); it != open.end();) {
@@ -204,7 +204,7 @@ DWORD WINAPI reader(void* parameter) noexcept {
                 std::lock_guard lock(p.mutex);
                 for (const auto& path : disconnected)
                     std::erase(p.known_paths, path);
-                generation = ++p.generation;
+                ++generation;
             }
             publish_snapshot(p, open, generation);
         } catch (...) {}

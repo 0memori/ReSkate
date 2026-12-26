@@ -134,7 +134,8 @@ void priority_merge_simd(std::uintptr_t param_1, std::uint32_t* param_2, std::ui
     const std::uint32_t layers = *reinterpret_cast<const std::uint32_t*>(param_3 + 0x4001c);
     const std::uint32_t count = *param_2;
     const std::size_t stride = raised.load(std::memory_order_relaxed) ? ts::raised_count : ts::stock_count;
-    if (!chunk || chunk > 0x10000u || count > stride) return original_priority_merge(param_1, param_2, param_3);
+    if (!chunk || chunk > 0x10000u || layers > 4u || count > stride)
+        return original_priority_merge(param_1, param_2, param_3);
     auto* const cursor = reinterpret_cast<volatile LONG*>(param_2 + 1);
     auto* const done = reinterpret_cast<volatile LONG*>(param_2 + 2);
     const float* const base_src = reinterpret_cast<const float*>(param_2 + 0x10);

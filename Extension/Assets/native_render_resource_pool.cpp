@@ -118,7 +118,19 @@ std::atomic<PrioSchedule> original_prio_schedule{};
 std::atomic<PrioWorker> original_prio_worker_a{};
 std::atomic<PrioWorker> original_prio_worker_b{};
 std::atomic<PrioReduce> original_prio_reduce{};
-std::atomic<std::byte*> enlarged_prio_scratch{};
+constexpr std::size_t max_enlarged_prio_scratches = 64;
+std::array<std::atomic<std::byte*>, max_enlarged_prio_scratches> enlarged_prio_scratches{};
+std::atomic<std::size_t> enlarged_prio_scratch_count{};
+
+bool is_enlarged_prio_scratch(const std::byte* p) noexcept {
+    if (!p) return false;
+    const auto count = (std::min)(
+        enlarged_prio_scratch_count.load(std::memory_order_acquire),
+        max_enlarged_prio_scratches);
+    for (std::size_t i = 0; i < count; ++i)
+        if (enlarged_prio_scratches[i].load(std::memory_order_relaxed) == p) return true;
+    return false;
+}
 std::mutex install_mutex;
 std::mutex allocation_mutex;
 Buffers reserved_buffers{};
@@ -172,6 +184,7 @@ bool validate_contract(std::uintptr_t base) noexcept {
         !matches(base + contract::needed_bitset_test_rva, contract::needed_bitset_test_expected) ||
         !matches(base + contract::needed_bitset_set2_rva, contract::needed_bitset_set2_expected) ||
         !matches(base + contract::prio_scratch_alloc_rva, contract::prio_scratch_alloc_entry) ||
+        !matches(base + contract::prio_scratch_store_rva, contract::prio_scratch_store_opcode) ||
         !matches(base + contract::prio_schedule_rva, contract::prio_schedule_entry) ||
         !matches(base + contract::prio_worker_a_rva, contract::prio_worker_a_entry) ||
         !matches(base + contract::prio_worker_b_rva, contract::prio_worker_b_entry) ||
@@ -393,7 +406,8 @@ void* __fastcall prio_scratch_alloc_hook(void* alloc) {
     if (!result) return nullptr;
     std::uint32_t scratch_ptr_offset = 0x50080;
     std::uint32_t patched_offset{};
-    if (read_memory(reinterpret_cast<const void*>(
+    if (matches(installed_base + contract::prio_scratch_store_rva, contract::prio_scratch_store_opcode) &&
+        read_memory(reinterpret_cast<const void*>(
                 installed_base + contract::prio_scratch_store_rva + 3),
             &patched_offset, sizeof(patched_offset)) &&
         patched_offset >= 0x50080 && patched_offset <= 0x200000) {
@@ -401,15 +415,30 @@ void* __fastcall prio_scratch_alloc_hook(void* alloc) {
     }
     auto* const old_scratch = load_field<std::byte*>(result, scratch_ptr_offset);
     if (!old_scratch) return result;
-    auto* const enlarged = static_cast<std::byte*>(VirtualAlloc(
-        nullptr, enlarged_prio_scratch_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    if (!enlarged) allocation_failure();
-    std::memcpy(enlarged + prio_control_offset, old_scratch + prio_control_offset, prio_control_bytes);
-    fill_prio_max(enlarged + prio_mesh_arrays_offset, 2 * prio_worker_count * prio_worker_floats);
+    std::byte* enlarged{};
+    std::size_t slot_index{};
+    {
+        std::lock_guard lock(allocation_mutex);
+        const auto count = enlarged_prio_scratch_count.load(std::memory_order_relaxed);
+        if (count >= max_enlarged_prio_scratches) {
+            logging::log(logging::Level::warning, logging::Channel::graphics,
+                "Render-resource pool: enlarged meshStreamPrio scratch table full ({}); keeping stock scratch.",
+                max_enlarged_prio_scratches);
+            return result;
+        }
+        enlarged = static_cast<std::byte*>(VirtualAlloc(
+            nullptr, enlarged_prio_scratch_bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (!enlarged) allocation_failure();
+        std::memcpy(enlarged + prio_control_offset, old_scratch + prio_control_offset, prio_control_bytes);
+        fill_prio_max(enlarged + prio_mesh_arrays_offset, 2 * prio_worker_count * prio_worker_floats);
+        slot_index = count;
+        enlarged_prio_scratches[count].store(enlarged, std::memory_order_relaxed);
+        enlarged_prio_scratch_count.store(count + 1, std::memory_order_release);
+    }
     store_field(result, scratch_ptr_offset, enlarged);
-    enlarged_prio_scratch.store(enlarged, std::memory_order_release);
     logging::log(logging::Level::info, logging::Channel::graphics,
-        "Render-resource pool: enlarged meshStreamPrio scratch (field +{:#x}).", scratch_ptr_offset);
+        "Render-resource pool: enlarged meshStreamPrio scratch #{} (field +{:#x}).",
+        slot_index + 1, scratch_ptr_offset);
     return result;
 }
 
@@ -417,7 +446,7 @@ void __fastcall prio_schedule_hook(std::byte* p1, void* p2, std::byte* p3) {
     const auto incoming_error = GetLastError();
     const auto original = original_prio_schedule.load(std::memory_order_acquire);
     if (!original) allocation_failure();
-    if (p1 && p3 && p3 == enlarged_prio_scratch.load(std::memory_order_acquire)) {
+    if (p1 && is_enlarged_prio_scratch(p3)) {
         const auto cur = load_field<std::uint32_t>(p1, 0x224);
         const auto total = load_field<std::uint32_t>(p1, 0x228);
         if (cur == 0 || total <= cur) {
@@ -447,7 +476,7 @@ void __fastcall prio_schedule_hook(std::byte* p1, void* p2, std::byte* p3) {
 void run_prio_worker(std::byte* p1, std::byte* p2, int worker_idx,
     std::ptrdiff_t limit_off, std::ptrdiff_t cursor_off, std::ptrdiff_t done_off,
     std::uintptr_t body_rva, PrioWorker fallback) {
-    if (!p2 || p2 != enlarged_prio_scratch.load(std::memory_order_acquire)) {
+    if (!is_enlarged_prio_scratch(p2)) {
         fallback(p1, p2, worker_idx);
         return;
     }
@@ -497,7 +526,7 @@ void __fastcall prio_worker_b_hook(std::byte* p1, std::byte* p2, int worker_idx)
 void __fastcall prio_reduce_hook(std::byte* p1, std::byte* p2) {
     const auto original = original_prio_reduce.load(std::memory_order_acquire);
     if (!original) allocation_failure();
-    if (!p2 || p2 != enlarged_prio_scratch.load(std::memory_order_acquire)) {
+    if (!is_enlarged_prio_scratch(p2)) {
         original(p1, p2);
         return;
     }

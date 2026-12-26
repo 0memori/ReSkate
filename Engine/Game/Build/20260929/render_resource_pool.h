@@ -31,6 +31,7 @@ inline constexpr auto index_table_constructor_entry = hex_bytes(
 
 inline constexpr auto prio_scratch_alloc_entry = hex_bytes(
     "48895c24104889742418574883ec304c");
+inline constexpr auto prio_scratch_store_opcode = hex_bytes("498998");
 inline constexpr auto prio_schedule_entry = hex_bytes(
     "488bc448895820555657415441554156");
 inline constexpr auto prio_worker_a_entry = hex_bytes(
@@ -216,17 +217,17 @@ inline constexpr std::array<std::uint8_t, 11> visibility_stub_prefix{
     0x48, 0x8b, 0x97, 0x30, 0xae, 0x1a, 0x01, // mov rdx,[rdi+0x11ab400]
     0x0f, 0xb6, 0x14, 0x0a                    // movzx edx,byte ptr [rdx+rcx]
 };
-inline constexpr std::array<std::uint8_t, 13> lod_entries_mesh_stub_prefix{
+inline constexpr std::array<std::uint8_t, 14> lod_entries_mesh_stub_prefix{
     0x48, 0x8b, 0x87, 0x30, 0xae, 0x1a, 0x01, // mov rax,[rdi+0x11aae30]
-    0x48, 0x05, 0x00, 0x20, 0x01, 0x00        // add rax,0x12000
+    0x48, 0x8d, 0x80, 0x00, 0x20, 0x01, 0x00  // lea rax,[rax+0x12000]
 };
-inline constexpr std::array<std::uint8_t, 13> lod_entries_other_stub_prefix{
+inline constexpr std::array<std::uint8_t, 14> lod_entries_other_stub_prefix{
     0x49, 0x8b, 0x86, 0x30, 0xae, 0x1a, 0x01, // mov rax,[r14+0x11aae30]
-    0x48, 0x05, 0x00, 0x20, 0x01, 0x00        // add rax,0x12000
+    0x48, 0x8d, 0x80, 0x00, 0x20, 0x01, 0x00  // lea rax,[rax+0x12000]
 };
 inline constexpr std::array<std::uint8_t, 14> needed_bitset_init_stub_prefix{
     0x4d, 0x8b, 0xb7, 0x30, 0xae, 0x1a, 0x01, // mov r14,[r15+0x11aae30]
-    0x49, 0x81, 0xc6, 0x00, 0x00, 0x01, 0x00  // add r14,0x10000
+    0x4d, 0x8d, 0xb6, 0x00, 0x00, 0x01, 0x00  // lea r14,[r14+0x10000]
 };
 inline constexpr std::array<std::uint8_t, 14> lod_entries_phase1_stub_prefix{
     0x49, 0x03, 0xaf, 0x30, 0xae, 0x1a, 0x01, // add rbp,[r15+0x11aae30]
